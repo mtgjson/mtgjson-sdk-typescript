@@ -123,7 +123,13 @@ export class MtgjsonSDK {
 		return this._conn.execute(query, params);
 	}
 
+	/**
+	 * Re-check the CDN for new MTGJSON data and reset internal state if any
+	 * cached file is stale. Stale files are re-downloaded individually the
+	 * next time they are needed. Returns true if state was reset.
+	 */
 	async refresh(): Promise<boolean> {
+		this._cache.resetRemoteVersion();
 		if (!(await this._cache.isStale())) return false;
 		this._conn._registeredViews.clear();
 		this._cards = null;

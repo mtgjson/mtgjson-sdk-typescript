@@ -1,12 +1,12 @@
-import { createWriteStream, existsSync } from "node:fs";
 import {
-	mkdir,
-	readFile,
-	rename,
-	rm,
-	unlink,
-	writeFile,
-} from "node:fs/promises";
+	createWriteStream,
+	existsSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { mkdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { get as httpsGet } from "node:https";
 import { join } from "node:path";
 import { createGunzip } from "node:zlib";
@@ -24,6 +24,18 @@ export type ProgressCallback = (
 	totalBytes: number | null,
 ) => void;
 
+/**
+ * Per-file version manifest kept in the cache directory. Maps each cached
+ * CDN filename to the MTGJSON version it was downloaded at.
+ */
+const VERSIONS_FILE = "versions.json";
+
+/**
+ * Downloads and caches MTGJSON data files from the CDN.
+ *
+ * Checks Meta.json for version changes and re-downloads each file whose
+ * recorded version no longer matches the CDN.
+ */
 export class CacheManager {
 	readonly cacheDir: string;
 	readonly offline: boolean;
@@ -52,19 +64,50 @@ export class CacheManager {
 		// No persistent HTTP client to close in Node
 	}
 
-	private async _localVersion(): Promise<string | null> {
-		const versionFile = join(this.cacheDir, "version.txt");
+	/**
+	 * Read the per-file version manifest. A missing or unreadable manifest
+	 * yields an empty map, so every file is treated as unversioned.
+	 *
+	 * The manifest is read and written synchronously so that concurrent
+	 * downloads cannot interleave a read-modify-write and drop an entry.
+	 */
+	private _loadVersions(): Record<string, string> {
 		try {
-			return (await readFile(versionFile, "utf-8")).trim();
+			const data: unknown = JSON.parse(
+				readFileSync(join(this.cacheDir, VERSIONS_FILE), "utf-8"),
+			);
+			if (data && typeof data === "object" && !Array.isArray(data)) {
+				return data as Record<string, string>;
+			}
 		} catch {
-			return null;
+			// missing or corrupt manifest
+		}
+		return {};
+	}
+
+	/**
+	 * Record the version a file was downloaded at. The manifest is re-read
+	 * first so entries written by other processes are preserved, and
+	 * replaced atomically.
+	 */
+	private _saveFileVersion(filename: string, version: string): void {
+		const path = join(this.cacheDir, VERSIONS_FILE);
+		const tmp = `${path}.tmp`;
+		const versions = this._loadVersions();
+		versions[filename] = version;
+		try {
+			writeFileSync(tmp, JSON.stringify(versions, null, 2), "utf-8");
+			renameSync(tmp, path);
+		} catch {
+			rmSync(tmp, { force: true });
 		}
 	}
 
-	private async _saveVersion(version: string): Promise<void> {
-		await writeFile(join(this.cacheDir, "version.txt"), version, "utf-8");
-	}
-
+	/**
+	 * Fetch the current MTGJSON version from Meta.json on the CDN. The result
+	 * is cached until {@link resetRemoteVersion} is called. Returns null if
+	 * offline or the CDN is unreachable.
+	 */
 	async remoteVersion(): Promise<string | null> {
 		if (this._remoteVersion) return this._remoteVersion;
 		if (this.offline) return null;
@@ -84,14 +127,28 @@ export class CacheManager {
 		}
 	}
 
+	/** Forget the cached CDN version so the next check re-fetches it. */
+	resetRemoteVersion(): void {
+		this._remoteVersion = null;
+	}
+
+	/**
+	 * Whether any cached data file is out of date compared to the CDN.
+	 *
+	 * Files that are not cached are ignored (they are downloaded on demand),
+	 * so an empty cache is never stale. Returns false if the CDN version
+	 * cannot be determined.
+	 */
 	async isStale(): Promise<boolean> {
-		const local = await this._localVersion();
 		const remote = await this.remoteVersion();
 		// If we can't reach remote (offline), not stale
 		if (remote === null) return false;
-		// No local version but remote available → stale
-		if (local === null) return true;
-		return local !== remote;
+		const versions = this._loadVersions();
+		return [...Object.values(PARQUET_FILES), ...Object.values(JSON_FILES)].some(
+			(filename) =>
+				versions[filename] !== remote &&
+				existsSync(join(this.cacheDir, filename)),
+		);
 	}
 
 	private async _downloadFile(filename: string, dest: string): Promise<void> {
@@ -170,66 +227,56 @@ export class CacheManager {
 		res.on("error", reject);
 	}
 
+	/**
+	 * Return the local path of a CDN file, downloading it when it is missing
+	 * or when its recorded version differs from the CDN's. Staleness is
+	 * tracked per file, so refreshing one file never marks the others as
+	 * current.
+	 */
+	private async _ensure(kind: string, filename: string): Promise<string> {
+		const localPath = join(this.cacheDir, filename);
+
+		if (this.offline) {
+			if (existsSync(localPath)) return localPath;
+			throw new Error(
+				`${kind} file ${filename} not cached and offline mode is enabled`,
+			);
+		}
+
+		// The version is captured before downloading: if the CDN publishes a
+		// new build mid-download the file is recorded at the older version and
+		// simply re-fetched on the next check, never mislabelled as newer.
+		const remote = await this.remoteVersion();
+		const stale = remote !== null && this._loadVersions()[filename] !== remote;
+		if (existsSync(localPath) && !stale) return localPath;
+
+		// Deduplicate: share a download already in flight for this file.
+		const existing = this._inFlight.get(filename);
+		if (existing) return existing;
+
+		const promise = (async () => {
+			await this._downloadFile(filename, localPath);
+			if (remote) this._saveFileVersion(filename, remote);
+			return localPath;
+		})();
+		this._inFlight.set(filename, promise);
+		try {
+			return await promise;
+		} finally {
+			this._inFlight.delete(filename);
+		}
+	}
+
 	async ensureParquet(viewName: string): Promise<string> {
 		const filename = PARQUET_FILES[viewName];
 		if (!filename) throw new Error(`Unknown parquet view: ${viewName}`);
-		const localPath = join(this.cacheDir, filename);
-
-		if (!existsSync(localPath) || (await this.isStale())) {
-			if (this.offline) {
-				if (existsSync(localPath)) return localPath;
-				throw new Error(
-					`Parquet file ${filename} not cached and offline mode is enabled`,
-				);
-			}
-			const existing = this._inFlight.get(filename);
-			if (existing) return existing;
-
-			const promise = (async () => {
-				await this._downloadFile(filename, localPath);
-				const version = await this.remoteVersion();
-				if (version) await this._saveVersion(version);
-				return localPath;
-			})();
-			this._inFlight.set(filename, promise);
-			try {
-				return await promise;
-			} finally {
-				this._inFlight.delete(filename);
-			}
-		}
-		return localPath;
+		return this._ensure("Parquet", filename);
 	}
 
 	async ensureJson(name: string): Promise<string> {
 		const filename = JSON_FILES[name];
 		if (!filename) throw new Error(`Unknown JSON file: ${name}`);
-		const localPath = join(this.cacheDir, filename);
-
-		if (!existsSync(localPath) || (await this.isStale())) {
-			if (this.offline) {
-				if (existsSync(localPath)) return localPath;
-				throw new Error(
-					`JSON file ${filename} not cached and offline mode is enabled`,
-				);
-			}
-			const existing = this._inFlight.get(filename);
-			if (existing) return existing;
-
-			const promise = (async () => {
-				await this._downloadFile(filename, localPath);
-				const version = await this.remoteVersion();
-				if (version) await this._saveVersion(version);
-				return localPath;
-			})();
-			this._inFlight.set(filename, promise);
-			try {
-				return await promise;
-			} finally {
-				this._inFlight.delete(filename);
-			}
-		}
-		return localPath;
+		return this._ensure("JSON", filename);
 	}
 
 	async loadJson(name: string): Promise<Record<string, unknown>> {
